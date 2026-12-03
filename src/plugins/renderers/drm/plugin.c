@@ -263,7 +263,11 @@ ply_renderer_buffer_free (ply_renderer_backend_t *backend,
 {
         struct drm_mode_destroy_dumb destroy_dumb_buffer_request;
 
-        if (buffer->added_fb)
+        /* CloseFB (Linux 6.8+) drops our handle but keeps an fb that is still
+         * being scanned out alive, so a retained splash stays on screen until
+         * the next DRM master or fbdev restore replaces it. RmFB would disable
+         * the plane first and flash black. */
+        if (buffer->added_fb && drmModeCloseFB (backend->device_fd, buffer->id) != 0)
                 drmModeRmFB (backend->device_fd, buffer->id);
 
         if (buffer->map_address != MAP_FAILED) {
@@ -879,6 +883,42 @@ free_heads (ply_renderer_backend_t *backend)
         }
 }
 
+/* Backends still open: on quit --retain-splash plymouthd unloads this
+ * plugin without close_device, and the kernel's fd-close cleanup would RmFB
+ * the scanout buffer, turning the plane off (black flash) before the fbdev
+ * restore or next DRM master repaints. */
+static ply_list_t *live_backends;
+
+static void
+close_fb_handle (void *key,
+                 void *data,
+                 void *user_data)
+{
+        ply_renderer_buffer_t *buffer = data;
+        ply_renderer_backend_t *backend = user_data;
+
+        /* CloseFB keeps an fb that is being scanned out on screen */
+        if (buffer->added_fb && drmModeCloseFB (backend->device_fd, buffer->id) == 0)
+                buffer->added_fb = false;
+}
+
+__attribute__((destructor)) static void
+retain_scanout_on_unload (void)
+{
+        ply_list_node_t *node;
+
+        if (live_backends == NULL)
+                return;
+
+        for (node = ply_list_get_first_node (live_backends); node != NULL;
+             node = ply_list_get_next_node (live_backends, node)) {
+                ply_renderer_backend_t *backend = ply_list_node_get_data (node);
+
+                if (backend->device_fd >= 0)
+                        ply_hashtable_foreach (backend->output_buffers, close_fb_handle, backend);
+        }
+}
+
 static ply_renderer_backend_t *
 create_backend (const char     *device_name,
                 ply_terminal_t *terminal,
@@ -908,6 +948,10 @@ create_backend (const char     *device_name,
                                                      ply_hashtable_direct_compare);
         backend->heads_by_controller_id = ply_hashtable_new (NULL, NULL);
 
+        if (live_backends == NULL)
+                live_backends = ply_list_new ();
+        ply_list_append_data (live_backends, backend);
+
         return backend;
 }
 
@@ -921,6 +965,8 @@ static void
 destroy_backend (ply_renderer_backend_t *backend)
 {
         ply_trace ("destroying renderer backend for device %s", backend->device_name);
+        if (live_backends != NULL)
+                ply_list_remove_data (live_backends, backend);
         free_heads (backend);
 
         free (backend->device_name);
